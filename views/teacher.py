@@ -14,13 +14,19 @@ logger = logging.getLogger(__name__)
 
 st.set_page_config(
     page_title="Cổng Giảng Viên",
-    layout="centered",
-    initial_sidebar_state="collapsed"
+    layout="wide",
+    initial_sidebar_state="expanded"
 )
 
 MAX_FAILED_LOGIN_ATTEMPTS = 5
 LOGIN_LOCK_SECONDS = 60
 FAILED_LOGIN_DELAY_SECONDS = 1.5
+
+# The page has two views, switched from the sidebar:
+#   VIEW_CONFIG: everything the lecturer sets up (never shown to students)
+#   VIEW_QR:     only the QR code and the on-screen code (what is projected)
+VIEW_CONFIG = "Cấu hình"
+VIEW_QR = "Hiển thị mã QR"
 
 SESSION_DEFAULTS = {
     "teacher_authenticated": False,
@@ -31,12 +37,21 @@ SESSION_DEFAULTS = {
     "qr_url": "",
     "qr_image_bytes": b"",
     "qr_base_url": "",
-    "qr_slot": -1,
+    "qr_slot": None,
     # Teacher GPS (see render_location_panel)
     "geo_nonce": 0,
     "geo_wait_nonce": 0,
     "location_message": "",
     "pending_location": None,
+    # Which view is shown (only the lecturer changes it), and lecturer-adjustable
+    # settings (see render_settings_panel). Streamlit forgets the value of an
+    # input that is not drawn in a run, and the QR view draws none of them, so
+    # the real values are kept in these plain keys.
+    "teacher_view": VIEW_CONFIG,
+    "saved_settings": class_session.SessionSettings(),
+    "saved_base_url": "",
+    "settings_message": "",
+    "qr_message": "",
 }
 for session_key, default_value in SESSION_DEFAULTS.items():
     if session_key not in st.session_state:
@@ -50,13 +65,23 @@ def show_notice(text: str):
     )
 
 
+def show_warning(text: str):
+    st.markdown(
+        f'<div class="warning-notice">{html.escape(text)}</div>',
+        unsafe_allow_html=True
+    )
+
+
 @st.fragment(run_every=1)
 def render_live_qr():
     """The QR display. Reruns every second WITHOUT rerunning the whole page.
 
     Every second it: deletes expired sessions (and their GPS data), updates the
-    countdown, and builds a new QR image when the 10-second slot has changed.
+    countdown, and builds a new QR image when the time slot has changed (the slot
+    length is the lecturer's "QR rotation" setting).
     The 4-digit on-screen code is shown here too.
+
+    This is the only thing the QR view shows: no settings, no links, no sheet.
     """
     if not st.session_state.get("qr_active"):
         return
@@ -80,7 +105,9 @@ def render_live_qr():
         )
         return
 
-    if security.current_qr_slot() != st.session_state.qr_slot or not st.session_state.qr_image_bytes:
+    rotation_seconds = session.settings.qr_rotation_seconds
+    current_slot_key = (rotation_seconds, security.current_qr_slot(rotation_seconds))
+    if current_slot_key != st.session_state.qr_slot or not st.session_state.qr_image_bytes:
         try:
             build_qr_for_current_slot(session)
         except Exception:
@@ -88,7 +115,9 @@ def render_live_qr():
 
     remaining_seconds = max(0, math.ceil(session.expires_at - time.time()))
     minutes, seconds = divmod(remaining_seconds, 60)
-    screen_code, code_seconds_left = security.get_screen_code(session.class_name, session.session_id)
+    screen_code, code_seconds_left = security.get_screen_code(
+        session.class_name, session.session_id, session.settings.screen_code_period_seconds
+    )
 
     st.markdown(
         f"""
@@ -114,15 +143,6 @@ def render_live_qr():
                 Mã xác nhận (sinh viên nhập sau khi quét QR) — đổi sau {code_seconds_left} giây
             </div>
             <div class="screen-code">{html.escape(screen_code)}</div>
-        </div>
-        <div class="url-outline-box">
-            <span style="color: #030391; font-weight: 700; font-size: 0.92rem;">
-                Đường dẫn của mã QR hiện tại:
-            </span><br/>
-            <a href="{html.escape(st.session_state.qr_url, quote=True)}" target="_blank" rel="noopener noreferrer"
-               style="color: #1488DB; font-weight: 600; text-decoration: none; font-size: 0.92rem;">
-                {html.escape(st.session_state.qr_url)}
-            </a>
         </div>
         """,
         unsafe_allow_html=True,
@@ -180,26 +200,48 @@ def make_qr_png_bytes(url: str) -> bytes:
     return png_bytes
 
 
-def build_qr_for_current_slot(session) -> None:
-    """Build the QR image for the current 10-second slot (a fresh signed token)."""
-    token = security.generate_qr_token(session.class_name, session.session_id, session.expires_at)
+def build_student_url(session) -> str:
+    """The link inside the QR for the CURRENT time slot (a fresh signed token)."""
+    token = security.generate_qr_token(
+        session.class_name,
+        session.session_id,
+        session.expires_at,
+        session.settings.qr_rotation_seconds,
+    )
     student_path = security.get_student_page_path()
-    url = f"{st.session_state.qr_base_url}/{student_path}?token={token}"
+    return f"{st.session_state.qr_base_url}/{student_path}?token={token}"
+
+
+def build_qr_for_current_slot(session) -> None:
+    """Build the QR image for the current time slot."""
+    url = build_student_url(session)
     qr_png_bytes = make_qr_png_bytes(url)
 
     # Replace the current QR atomically only after both URL and image are ready.
+    rotation_seconds = session.settings.qr_rotation_seconds
     st.session_state.qr_url = url
     st.session_state.qr_image_bytes = qr_png_bytes
-    st.session_state.qr_slot = security.current_qr_slot()
+    st.session_state.qr_slot = (rotation_seconds, security.current_qr_slot(rotation_seconds))
 
 
-def generate_new_qr(tab_name: str, base_url: str):
+def get_chosen_settings() -> class_session.SessionSettings:
+    return class_session.clamp_settings(st.session_state.saved_settings)
+
+
+def generate_new_qr(tab_name: str, base_url: str, settings: class_session.SessionSettings):
     # Starts a session, or RENEWS the running one: the 10-minute clock restarts
-    # and the stored GPS locations are kept.
-    session = class_session.start_session(tab_name)
+    # and the stored GPS locations are kept. The settings on screen are applied
+    # to the session either way.
+    session = class_session.start_session(tab_name, settings)
+    radius_changed = class_session.update_settings(tab_name, settings)
+    if radius_changed:
+        update_result = class_session.recompute_all_gps_flags(tab_name)
+        if not update_result.success:
+            logger.warning("[QR] Could not refresh GPS flags after a radius change: %s", update_result.message)
+
     st.session_state.current_class = session.class_name
     st.session_state.qr_base_url = base_url.rstrip("/")
-    st.session_state.qr_slot = -1
+    st.session_state.qr_slot = None
     build_qr_for_current_slot(session)
     st.session_state.qr_active = True
 
@@ -223,7 +265,7 @@ def request_new_qr(typed_class_name: str, typed_base_url: str) -> str:
 
         logger.info("[QR] Stage 2/3: generating signed session URL")
         base_url = normalize_base_url(typed_base_url)
-        generate_new_qr(lookup_result.tab_name, base_url)
+        generate_new_qr(lookup_result.tab_name, base_url, get_chosen_settings())
 
         image_size = len(st.session_state.qr_image_bytes)
         logger.info(
@@ -337,13 +379,247 @@ def render_location_panel(typed_class_name: str) -> None:
         show_notice("Chưa đặt vị trí lớp học.")
 
 
+def render_settings_panel(class_name: str) -> None:
+    """Lecturer-adjustable settings: QR rotation, on-screen code period, GPS distance.
+
+    The inputs live outside a form on purpose: the GPS quality warnings under the
+    radius update as soon as the number changes. Nothing reaches the running
+    session until the lecturer creates/renews the QR or presses "Áp dụng".
+    """
+    st.markdown('<div class="section-title">Cấu hình điểm danh</div>', unsafe_allow_html=True)
+
+    # Put the saved values back into the inputs after a visit to the QR view.
+    saved_settings = st.session_state.saved_settings
+    for input_key, saved_value in (
+        ("setting_qr_rotation_seconds", saved_settings.qr_rotation_seconds),
+        ("setting_screen_code_period_seconds", saved_settings.screen_code_period_seconds),
+        ("setting_gps_radius_meters", saved_settings.gps_radius_meters),
+    ):
+        if input_key not in st.session_state:
+            st.session_state[input_key] = saved_value
+
+    status = class_session.get_teacher_status(class_name) if class_name else {"session_open": False}
+    session_open = status.get("session_open", False)
+
+    if st.session_state.settings_message:
+        show_notice(st.session_state.settings_message)
+        st.session_state.settings_message = ""
+
+    qr_rotation_seconds = st.number_input(
+        "Mã QR tự đổi sau mỗi (giây)",
+        min_value=class_session.MIN_QR_ROTATION_SECONDS,
+        max_value=class_session.MAX_QR_ROTATION_SECONDS,
+        step=5,
+        key="setting_qr_rotation_seconds",
+    )
+    st.caption(
+        f"Một mã QR quét được trong khoảng {qr_rotation_seconds}-{2 * qr_rotation_seconds} giây. "
+        "Càng ngắn thì ảnh chụp QR gửi cho người khác càng nhanh hết hạn, nhưng sinh viên "
+        "phải quét nhanh hơn."
+    )
+
+    screen_code_period_seconds = st.number_input(
+        "Mã xác nhận tự đổi sau mỗi (giây)",
+        min_value=class_session.MIN_SCREEN_CODE_PERIOD_SECONDS,
+        max_value=class_session.MAX_SCREEN_CODE_PERIOD_SECONDS,
+        step=1,
+        key="setting_screen_code_period_seconds",
+    )
+    st.caption(
+        f"Một mã xác nhận nhập được trong khoảng {screen_code_period_seconds}-"
+        f"{2 * screen_code_period_seconds} giây. Nên để đủ lâu cho sinh viên kịp gõ mã."
+    )
+
+    gps_radius_meters = st.number_input(
+        "Khoảng cách tối đa so với lớp học (mét)",
+        min_value=class_session.MIN_GPS_RADIUS_METERS,
+        max_value=class_session.MAX_GPS_RADIUS_METERS,
+        step=10,
+        key="setting_gps_radius_meters",
+    )
+    st.caption(
+        "Sinh viên ở xa vị trí lớp học hơn mức này sẽ bị gắn cờ OUT_OF_RANGE trong Google Sheet "
+        "(không bị chặn). Chỉ có tác dụng sau khi đã đặt vị trí lớp học."
+    )
+
+    st.session_state.saved_settings = class_session.clamp_settings(
+        class_session.SessionSettings(
+            qr_rotation_seconds=qr_rotation_seconds,
+            screen_code_period_seconds=screen_code_period_seconds,
+            gps_radius_meters=gps_radius_meters,
+        )
+    )
+
+    teacher_accuracy = status.get("accuracy") if status.get("has_location") else None
+    for warning_text in class_session.build_gps_radius_warnings(
+        gps_radius_meters, teacher_accuracy, status.get("student_accuracy_median")
+    ):
+        show_warning(warning_text)
+
+    if not session_open:
+        st.caption("Cấu hình này sẽ được dùng khi bấm Tạo mã QR.")
+        return
+
+    running_settings = status["settings"]
+    show_notice(
+        f"Đang chạy: mã QR đổi mỗi {running_settings.qr_rotation_seconds} giây · "
+        f"mã xác nhận đổi mỗi {running_settings.screen_code_period_seconds} giây · "
+        f"khoảng cách tối đa {running_settings.gps_radius_meters} m"
+    )
+
+    chosen_settings = get_chosen_settings()
+    if chosen_settings != running_settings:
+        st.caption("Có thay đổi chưa áp dụng cho phiên đang chạy.")
+        if st.button("Áp dụng cấu hình", key="apply_settings", use_container_width=True):
+            radius_changed = class_session.update_settings(class_name, chosen_settings)
+            if radius_changed is None:
+                st.session_state.settings_message = "Phiên điểm danh của lớp này đã kết thúc."
+            elif radius_changed:
+                with st.spinner("Đang cập nhật cờ GPS cho sinh viên..."):
+                    update_result = class_session.recompute_all_gps_flags(class_name)
+                if update_result.success:
+                    st.session_state.settings_message = "Đã áp dụng cấu hình và cập nhật cờ GPS."
+                else:
+                    st.session_state.settings_message = (
+                        "Đã áp dụng cấu hình nhưng chưa cập nhật được cờ GPS trên Google Sheet: "
+                        f"{update_result.message}"
+                    )
+            else:
+                st.session_state.settings_message = "Đã áp dụng cấu hình."
+            st.rerun()
+
+
+def create_qr(typed_class_name: str, typed_base_url: str) -> str:
+    """Create/renew the QR and stay on this view; returns "" or an error message.
+
+    The lecturer decides when to show the QR, by choosing "Hiển thị mã QR" in the
+    sidebar, and can come back to this view any time to change something and redo.
+    """
+    with st.spinner("Đang kiểm tra lớp và tạo mã QR..."):
+        error_message = request_new_qr(typed_class_name, typed_base_url)
+    if not error_message:
+        st.session_state.qr_message = (
+            f'Đã tạo mã QR cho lớp {st.session_state.current_class}. '
+            f'Chọn "{VIEW_QR}" ở thanh bên trái khi muốn chiếu cho sinh viên.'
+        )
+        st.rerun()
+    return error_message
+
+
+def render_config_view() -> None:
+    """Everything the lecturer sets up. Never put this on the projector."""
+    if security.is_using_default_teacher_password():
+        show_notice(
+            "Đang dùng mật khẩu mặc định. Hãy đặt "
+            f"{security.TEACHER_PASSWORD_ENVIRONMENT_VARIABLE} trong Streamlit Secrets "
+            "(hoặc biến môi trường khi chạy local) để đổi mật khẩu."
+        )
+
+    escaped_sheet_url = html.escape(gsheets_api.SHEET_URL, quote=True)
+    st.markdown(f"""
+    <div class="url-outline-box" style="margin: 0 0 16px 0;">
+        <a href="{escaped_sheet_url}" target="_blank" rel="noopener noreferrer" style="color: #1488DB; font-weight: 600; text-decoration: none; font-size: 0.92rem;">
+            <span style="color: #030391; font-weight: 700; font-size: 0.92rem;">
+                Link Google Sheet điểm danh
+            </span>
+        </a>
+    </div>
+    """, unsafe_allow_html=True)
+
+    class_input = st.text_input(
+        "Tên lớp",
+        value=st.session_state.current_class,
+        placeholder="VD: L01, L02"
+    )
+    typed_class_name = class_input.strip()
+
+    render_settings_panel(typed_class_name or st.session_state.current_class)
+
+    if "base_url_input" not in st.session_state:
+        st.session_state.base_url_input = st.session_state.saved_base_url
+
+    with st.expander("Tùy chọn nâng cao"):
+        base_url_input = st.text_input(
+            "Địa chỉ máy chủ (không bắt buộc)",
+            key="base_url_input",
+            placeholder=get_default_base_url()
+        )
+        st.session_state.saved_base_url = base_url_input
+        st.caption(
+            "Để deploy cloud, đặt PUBLIC_BASE_URL trong Streamlit Secrets thành URL "
+            "https://...streamlit.app. Ô này chỉ dùng để ghi đè tạm thời; để trống "
+            "sẽ tự dùng PUBLIC_BASE_URL (hoặc IP LAN khi chạy local)."
+        )
+
+    st.markdown('<div class="section-title">Mã QR</div>', unsafe_allow_html=True)
+    if st.session_state.qr_message:
+        show_notice(st.session_state.qr_message)
+        st.session_state.qr_message = ""
+    qr_error_message = ""
+
+    if st.session_state.qr_active:
+        create_column, refresh_column, stop_column = st.columns(3)
+        with create_column:
+            if st.button("Tạo mã QR", use_container_width=True):
+                qr_error_message = create_qr(typed_class_name, base_url_input)
+        with refresh_column:
+            if st.button("Làm mới mã QR", type="secondary", use_container_width=True):
+                qr_error_message = create_qr(
+                    typed_class_name or st.session_state.current_class,
+                    base_url_input
+                )
+        with stop_column:
+            if st.button("Tắt mã QR", type="secondary", use_container_width=True):
+                # Stopping deletes this session's GPS data (flags stay in the sheet).
+                class_session.stop_session(st.session_state.current_class)
+                st.session_state.qr_active = False
+                st.session_state.qr_image_bytes = b""
+                st.session_state.qr_url = ""
+                st.rerun()
+    else:
+        if st.button("Tạo mã QR", use_container_width=True):
+            qr_error_message = create_qr(typed_class_name, base_url_input)
+
+    if qr_error_message:
+        show_notice(qr_error_message)
+
+    if st.session_state.qr_active:
+        running_session = class_session.get_open_session(st.session_state.current_class)
+        if running_session is not None:
+            with st.expander("Đường dẫn kiểm thử (đừng chiếu lên màn hình)"):
+                test_url = html.escape(build_student_url(running_session), quote=True)
+                st.markdown(
+                    f'<a href="{test_url}" target="_blank" rel="noopener noreferrer" '
+                    f'style="color: #1488DB; font-weight: 600; word-break: break-all;">{test_url}</a>',
+                    unsafe_allow_html=True,
+                )
+                st.caption(
+                    "Đường dẫn đổi theo chu kỳ của mã QR; tải lại trang để lấy đường dẫn mới. "
+                    "Dùng để so địa chỉ IP/cổng khi điện thoại không mở được trang."
+                )
+
+    render_location_panel(typed_class_name)
+
+
+def render_qr_view() -> None:
+    """Only the QR code and the on-screen code: this is what the students see."""
+    if st.session_state.qr_active:
+        render_live_qr()
+    else:
+        show_notice('Chưa có mã QR. Chọn "Cấu hình" ở thanh bên trái để tạo mã.')
+
+
 st.markdown("""
 <style>
     @import url('https://fonts.googleapis.com/css2?family=Segoe+UI:wght@400;600;700&display=swap');
 
     :root, html, body, .stApp,
     [data-testid="stAppViewContainer"],
-    [data-testid="stMain"] {
+    [data-testid="stMain"],
+    header,
+    [data-testid="stHeader"],
+    section[data-testid="stSidebar"],
+    #stSidebar {
         color-scheme: only light !important;
         forced-color-adjust: none !important;
         --primary-dark: #030391;
@@ -355,13 +631,75 @@ st.markdown("""
         color: #000000 !important;
     }
 
-    #MainMenu, footer, header {
+    header,
+    [data-testid="stHeader"],
+    header *,
+    [data-testid="stHeader"] *,
+    section[data-testid="stSidebar"],
+    #stSidebar,
+    section[data-testid="stSidebar"] *,
+    #stSidebar * {
+        color: #000000 !important;
+        -webkit-text-fill-color: #000000 !important;
+        fill: #000000 !important;
+    }
+
+    header[data-testid="stHeader"] {
+        background-color: #FFFFFF !important;
+        border-bottom: 1px solid #E5E7EB;
+    }
+    header[data-testid="stHeader"] > div {
+        background-color: #FFFFFF !important;
+        padding: 0 1rem !important;
+        align-items: center !important;
+    }
+
+    section[data-testid="stSidebar"],
+    #stSidebar,
+    section[data-testid="stSidebar"] > div:first-child,
+    #stSidebar > div {
+    background-color: #FFFFFF !important;
+        background: #FFFFFF !important;
+    }
+    section[data-testid="stSidebar"] > div:first-child,
+    #stSidebar > div {
+        padding: 0.5rem 1rem 1.25rem 1rem !important;
+    }
+
+    [data-testid="stSidebarCollapseButton"],
+    [data-testid="collapsedControl"] {
+        margin-top: 0 !important;
+        padding-top: 0 !important;
+        display: flex !important;
+        align-items: center !important;
+        opacity: 1 !important;
+        visibility: visible !important;
+    }
+    [data-testid="stSidebarCollapseButton"] button,
+    [data-testid="collapsedControl"] button {
+    opacity: 1 !important;
+        visibility: visible !important;
+        background-color: transparent !important;
+        color: #000000 !important;
+    }
+    [data-testid="stSidebarCollapseButton"] svg,
+    [data-testid="stSidebarCollapseButton"] span,
+    [data-testid="collapsedControl"] svg,
+    [data-testid="collapsedControl"] span {
+        opacity: 1 !important;
+        visibility: visible !important;
+        fill: #000000 !important;
+        stroke: #000000 !important;
+        color: #000000 !important;
+    }
+
+    #MainMenu, footer {
         visibility: hidden;
     }
 
     .block-container {
         max-width: 720px !important;
-        padding-top: 2.2rem !important;
+        padding-top: 4.5rem !important;
         padding-bottom: 3rem !important;
         margin: 0 auto !important;
     }
@@ -480,6 +818,70 @@ st.markdown("""
         margin-bottom: 4px !important;
     }
 
+    div[data-testid="stNumberInput"] > div,
+    div[data-testid="stNumberInput"] div[data-baseweb="input"],
+    div[data-testid="stNumberInput"] div[data-baseweb="base-input"],
+    div[data-testid="stNumberInput"] div[data-baseweb="input"] > div {
+        background: #FFFFFF !important;
+        background-color: #FFFFFF !important;
+        background-image: none !important;
+        color: #000000 !important;
+        box-shadow: none !important;
+    }
+
+    div[data-testid="stNumberInput"] div[data-baseweb="input"] {
+        border: 2px solid #030391 !important;
+        border-radius: 14px !important;
+        min-height: 52px !important;
+        padding: 0 4px !important;
+        transition: box-shadow 0.2s ease !important;
+    }
+
+    div[data-testid="stNumberInput"] div[data-baseweb="base-input"] {
+        border: none !important;
+        background-color: #FFFFFF !important;
+    }
+
+    div[data-testid="stNumberInput"] div[data-baseweb="input"]:focus-within {
+        border: 2px solid #030391 !important;
+        box-shadow: 0 0 0 3px rgba(3, 3, 145, 0.12) !important;
+    }
+
+    div[data-testid="stNumberInput"] input {
+        -webkit-appearance: none !important;
+        appearance: none !important;
+        background: #FFFFFF !important;
+        background-color: #FFFFFF !important;
+        color: #000000 !important;
+        -webkit-text-fill-color: #000000 !important;
+        caret-color: #030391 !important;
+        font-size: 1.1rem !important;
+        font-weight: 600 !important;
+        padding: 10px 14px !important;
+    }
+
+    div[data-testid="stNumberInput"] button {
+        background: #FFFFFF !important;
+        background-color: #FFFFFF !important;
+        color: #030391 !important;
+        border: none !important;
+    }
+    div[data-testid="stNumberInput"] button:hover {
+        background-color: #F0F4FF !important;
+        color: #1488DB !important;
+    }
+    div[data-testid="stNumberInput"] button svg {
+        fill: #030391 !important;
+        color: #030391 !important;
+    }
+
+    .stNumberInput label p {
+        color: var(--primary-dark) !important;
+        font-size: 1rem !important;
+        font-weight: 700 !important;
+        margin-bottom: 4px !important;
+    }
+
     /* Nút bấm viền bo góc, nền trắng */
     .stButton > button,
     div[data-testid="stFormSubmitButton"] > button {
@@ -503,11 +905,15 @@ st.markdown("""
         transform: scale(0.985) !important;
     }
 
-    button[kind="secondary"] {
+    button[kind="secondary"],
+    button[data-testid="stBaseButton-secondary"] {
+        background-color: #FFFFFF !important;
         border: 1.8px solid var(--primary-light) !important;
         color: var(--primary-light) !important;
     }
-    button[kind="secondary"]:hover {
+    button[kind="secondary"]:hover,
+    button[data-testid="stBaseButton-secondary"]:hover {
+        background-color: #F8FAFC !important;
         border-color: var(--primary-dark) !important;
         color: var(--primary-dark) !important;
     }
@@ -598,20 +1004,68 @@ st.markdown("""
         border-color: var(--primary-light);
         color: var(--primary-light);
     }
+
+    /* Cảnh báo chất lượng GPS: viền cam, không màu nền */
+    .warning-notice {
+        background-color: transparent !important;
+        border: 1.8px solid #B54708;
+        border-radius: 14px;
+        padding: 10px 16px;
+        margin: 8px 0 12px 0;
+        color: #B54708;
+        font-weight: 600;
+        font-size: 0.92rem;
+    }
+
+    /* Nút của chế độ đang chọn */
+    button[kind="primary"] {
+        background-color: var(--primary-dark) !important;
+        border-color: var(--primary-dark) !important;
+        color: #FFFFFF !important;
+    }
+    button[kind="primary"] p {
+        color: #FFFFFF !important;
+    }
 </style>
 """, unsafe_allow_html=True)
 
-st.markdown("""
-<div class="header-box">
-    <h1>CỔNG GIẢNG VIÊN</h1>
-    <p>Quản lý điểm danh bằng mã QR</p>
-</div>
-""", unsafe_allow_html=True)
+is_qr_view = st.session_state.teacher_authenticated and st.session_state.teacher_view == VIEW_QR
+if not is_qr_view:
+    st.markdown("""
+    <div class="header-box">
+        <h1>CỔNG GIẢNG VIÊN</h1>
+        <p>Quản lý điểm danh bằng mã QR</p>
+    </div>
+    """, unsafe_allow_html=True)
 
 force_light_inputs()
 
 # Lazy cleanup: delete expired attendance sessions (and their GPS data).
 class_session.sweep_expired()
+
+
+def render_sidebar() -> None:
+    """Simple sidebar to switch views and log out."""
+    selected_view = st.radio(
+        "Chế độ",
+        options=[VIEW_CONFIG, VIEW_QR],
+        index=0 if st.session_state.teacher_view == VIEW_CONFIG else 1,
+        key="sidebar_view_radio",
+    )
+    if selected_view != st.session_state.teacher_view:
+        st.session_state.teacher_view = selected_view
+        st.rerun()
+
+    if st.button(
+        "Đăng xuất",
+        key="logout_button",
+        help="Đăng xuất",
+        type="secondary",
+        use_container_width=True,
+    ):
+        st.session_state.teacher_authenticated = False
+        st.session_state.qr_active = False
+        st.rerun()
 
 
 # SIGN-IN
@@ -650,97 +1104,10 @@ if not st.session_state.teacher_authenticated:
 # QR MANAGEMENT
 
 else:
-    status_column, logout_column = st.columns([3.2, 1])
-    with status_column:
-        st.markdown("""
-        <div class="outlined-notice" style="margin: 0; padding: 12px 16px;">
-            Đã đăng nhập
-        </div>
-        """, unsafe_allow_html=True)
-    with logout_column:
-        if st.button("Đăng xuất", type="secondary", use_container_width=True):
-            st.session_state.teacher_authenticated = False
-            st.session_state.qr_active = False
-            st.rerun()
+    with st.sidebar:
+        render_sidebar()
 
-    st.write("")
-
-    if security.is_using_default_teacher_password():
-        show_notice(
-            "Đang dùng mật khẩu mặc định. Hãy đặt "
-            f"{security.TEACHER_PASSWORD_ENVIRONMENT_VARIABLE} trong Streamlit Secrets "
-            "(hoặc biến môi trường khi chạy local) để đổi mật khẩu."
-        )
-
-    escaped_sheet_url = html.escape(gsheets_api.SHEET_URL, quote=True)
-    st.markdown(f"""
-    <div class="url-outline-box" style="margin: 0 0 16px 0;">
-        <a href="{escaped_sheet_url}" target="_blank" rel="noopener noreferrer" style="color: #1488DB; font-weight: 600; text-decoration: none; font-size: 0.92rem;">
-            <span style="color: #030391; font-weight: 700; font-size: 0.92rem;">
-                Link Google Sheet điểm danh
-            </span>
-        </a>
-    </div>
-    """, unsafe_allow_html=True)
-
-    class_input = st.text_input(
-        "Tên lớp",
-        value=st.session_state.current_class,
-        placeholder="VD: L01, L02"
-    )
-    typed_class_name = class_input.strip()
-
-    with st.expander("Tùy chọn nâng cao"):
-        base_url_input = st.text_input(
-            "Địa chỉ máy chủ (không bắt buộc)",
-            key="base_url_input",
-            placeholder=get_default_base_url()
-        )
-        st.caption(
-            "Để deploy cloud, đặt PUBLIC_BASE_URL trong Streamlit Secrets thành URL "
-            "https://...streamlit.app. Ô này chỉ dùng để ghi đè tạm thời; để trống "
-            "sẽ tự dùng PUBLIC_BASE_URL (hoặc IP LAN khi chạy local)."
-        )
-
-    qr_error_message = ""
-
-    if st.session_state.qr_active:
-        create_column, refresh_column, stop_column = st.columns(3)
-        with create_column:
-            if st.button("Tạo mã QR", use_container_width=True):
-                with st.spinner("Đang kiểm tra lớp và tạo mã QR..."):
-                    qr_error_message = request_new_qr(typed_class_name, base_url_input)
-                if not qr_error_message:
-                    st.rerun()
-        with refresh_column:
-            if st.button("Làm mới mã QR", type="secondary", use_container_width=True):
-                with st.spinner("Đang kiểm tra lớp và tạo mã QR mới..."):
-                    qr_error_message = request_new_qr(
-                        typed_class_name or st.session_state.current_class,
-                        base_url_input
-                    )
-                if not qr_error_message:
-                    st.rerun()
-        with stop_column:
-            if st.button("Tắt mã QR", type="secondary", use_container_width=True):
-                # Stopping deletes this session's GPS data (flags stay in the sheet).
-                class_session.stop_session(st.session_state.current_class)
-                st.session_state.qr_active = False
-                st.session_state.qr_image_bytes = b""
-                st.session_state.qr_url = ""
-                st.rerun()
+    if st.session_state.teacher_view == VIEW_QR:
+        render_qr_view()
     else:
-        if st.button("Tạo mã QR", use_container_width=True):
-            with st.spinner("Đang kiểm tra lớp và tạo mã QR..."):
-                qr_error_message = request_new_qr(typed_class_name, base_url_input)
-            if not qr_error_message:
-                st.rerun()
-
-    if qr_error_message:
-        show_notice(qr_error_message)
-
-    # The live QR (rotating token + on-screen code). It refreshes by itself.
-    if st.session_state.qr_active:
-        render_live_qr()
-
-    render_location_panel(typed_class_name)
+        render_config_view()

@@ -16,16 +16,19 @@ SECRET_KEY_PATH = PROJECT_ROOT / "secret.key"
 # One attendance session (from creating the QR until it stops) lasts this long.
 # "Renew" restarts this clock.
 QR_VALIDITY_SECONDS = 600
-# The QR on the projector changes every QR_ROTATION_SECONDS. The server accepts
-# the current slot and the previous one, so a scan stays valid for 10-20 s.
-# The window only applies to OPENING the page; afterwards the student may take
-# STUDENT_FORM_SECONDS to type their details (no time pressure).
-QR_ROTATION_SECONDS = 30
+# The QR on the projector changes every "rotation" seconds. The server accepts
+# the current slot and the previous one, so a scan stays valid for between one
+# and two rotations. The window only applies to OPENING the page; afterwards the
+# student may take STUDENT_FORM_SECONDS to type their details (no time pressure).
+# The rotation is chosen by the lecturer (default below) and is stored, signed,
+# inside every QR token, so the student page needs no extra lookup to check it.
+DEFAULT_QR_ROTATION_SECONDS = 30
 QR_ACCEPTED_PREVIOUS_SLOTS = 1
 STUDENT_FORM_SECONDS = 600
 
-# The 4-digit code shown next to the QR on the teacher screen.
-SCREEN_CODE_PERIOD_SECONDS = 13
+# The 4-digit code shown next to the QR on the teacher screen. Its period is also
+# chosen by the lecturer; it is read from the running session on the server.
+DEFAULT_SCREEN_CODE_PERIOD_SECONDS = 13
 SCREEN_CODE_ACCEPTED_PREVIOUS = 1
 SCREEN_CODE_LENGTH = 4
 
@@ -125,14 +128,19 @@ class TokenCheckResult:
     message: str
 
 
-def current_qr_slot(now: float = None) -> int:
-    """Index of the current QR_ROTATION_SECONDS-long time slot."""
-    return int((time.time() if now is None else now) // QR_ROTATION_SECONDS)
+def current_qr_slot(rotation_seconds: int, now: float = None) -> int:
+    """Index of the current time slot, when slots are rotation_seconds long."""
+    return int((time.time() if now is None else now) // rotation_seconds)
 
 
-def generate_qr_token(class_name: str, session_id: str, session_expires_at: float) -> str:
+def generate_qr_token(
+    class_name: str, session_id: str, session_expires_at: float, rotation_seconds: int
+) -> str:
     """Token for the CURRENT time slot. The teacher page calls this every slot."""
-    payload = f"{int(session_expires_at)}|{current_qr_slot()}|{session_id}|{class_name}"
+    payload = (
+        f"{int(session_expires_at)}|{current_qr_slot(rotation_seconds)}|"
+        f"{int(rotation_seconds)}|{session_id}|{class_name}"
+    )
     encoded_payload = _encode_base64_url(payload.encode("utf-8"))
     return f"{encoded_payload}.{_sign(encoded_payload)}"
 
@@ -151,12 +159,15 @@ def validate_token(token: str) -> TokenCheckResult:
             return failure(broken_message)
 
         payload = _decode_base64_url(encoded_payload).decode("utf-8")
-        payload_parts = payload.split("|", 3)
-        if len(payload_parts) != 4:
+        payload_parts = payload.split("|", 4)
+        if len(payload_parts) != 5:
             return failure(broken_message)
-        expires_at_text, slot_text, session_id, class_name = payload_parts
+        expires_at_text, slot_text, rotation_text, session_id, class_name = payload_parts
         expires_at = float(expires_at_text)
         token_slot = int(slot_text)
+        rotation_seconds = int(rotation_text)
+        if rotation_seconds < 1:
+            return failure(broken_message)
     except (ValueError, UnicodeError):
         return failure(broken_message)
 
@@ -166,7 +177,7 @@ def validate_token(token: str) -> TokenCheckResult:
             class_name, session_id, expires_at,
         )
 
-    slots_old = current_qr_slot() - token_slot
+    slots_old = current_qr_slot(rotation_seconds) - token_slot
     if slots_old < 0 or slots_old > QR_ACCEPTED_PREVIOUS_SLOTS:
         return failure(
             "Mã QR này đã được thay đổi. Hãy quét lại mã QR đang hiển thị trên màn hình.",
@@ -187,17 +198,19 @@ def _screen_code_for_slot(class_name: str, session_id: str, slot: int) -> str:
     return str(number).zfill(SCREEN_CODE_LENGTH)
 
 
-def get_screen_code(class_name: str, session_id: str):
+def get_screen_code(class_name: str, session_id: str, period_seconds: int):
     """Return (current code, seconds until it changes) for the teacher screen."""
     now = time.time()
-    slot = int(now // SCREEN_CODE_PERIOD_SECONDS)
-    seconds_left = int((slot + 1) * SCREEN_CODE_PERIOD_SECONDS - now) + 1
+    slot = int(now // period_seconds)
+    seconds_left = int((slot + 1) * period_seconds - now) + 1
     return _screen_code_for_slot(class_name, session_id, slot), seconds_left
 
 
-def check_screen_code(class_name: str, session_id: str, entered_code: str) -> bool:
+def check_screen_code(
+    class_name: str, session_id: str, entered_code: str, period_seconds: int
+) -> bool:
     entered_code = entered_code.strip()
-    current_slot = int(time.time() // SCREEN_CODE_PERIOD_SECONDS)
+    current_slot = int(time.time() // period_seconds)
     for slots_back in range(SCREEN_CODE_ACCEPTED_PREVIOUS + 1):
         expected = _screen_code_for_slot(class_name, session_id, current_slot - slots_back)
         if hmac.compare_digest(entered_code.encode("utf-8"), expected.encode("utf-8")):

@@ -17,10 +17,10 @@ Hệ thống **không bao giờ chặn** sinh viên. Mọi trường hợp đán
 
 | Lớp bảo vệ | Cách hoạt động |
 |---|---|
-| **QR xoay vòng** | QR đổi mỗi **20 giây**; server chấp nhận mã hiện tại và mã liền trước (quét được trong 20-40 giây). Ảnh chụp hoặc đường dẫn gửi muộn sẽ vô dụng. Chỉ cần quét kịp lúc **mở trang**; sau đó sinh viên có tối đa 10 phút để nhập thông tin, không bị áp lực thời gian. |
-| **Mã xác nhận trên màn hình** | Cạnh QR có mã 4 chữ số đổi mỗi **10 giây** (chấp nhận mã hiện tại và mã liền trước). Sinh viên nhập mã này một lần, ở bước **Tiếp tục**. Người ở xa chỉ có đường dẫn sẽ không có mã. |
+| **QR xoay vòng** | QR đổi mỗi **N giây** (giảng viên chọn, mặc định 30); server chấp nhận mã hiện tại và mã liền trước, nên một mã quét được trong khoảng N đến 2N giây. Ảnh chụp hoặc đường dẫn gửi muộn sẽ vô dụng. Chỉ cần quét kịp lúc **mở trang**; sau đó sinh viên có tối đa 10 phút để nhập thông tin, không bị áp lực thời gian. |
+| **Mã xác nhận trên màn hình** | Cạnh QR có mã 4 chữ số đổi mỗi **N giây** (giảng viên chọn, mặc định 13; chấp nhận mã hiện tại và mã liền trước). Sinh viên nhập mã này một lần, ở bước **Tiếp tục**. Người ở xa chỉ có đường dẫn sẽ không có mã. |
 | **Cờ `Duplicate Device`** | Một thiết bị điểm danh cho Mã SV **khác** trong cùng ngày. Kết hợp: cookie, localStorage, và (cho tab ẩn danh) **cùng IP + cùng "chữ ký" thiết bị**. IP đứng một mình không phải dấu hiệu (cả lớp dùng chung IP Wi-Fi trường). Cả hai ô (người trước và người sau) đều được gắn cờ, kèm các tín hiệu khớp. |
-| **Cờ GPS** | `OUT_OF_RANGE`, `GPS_DENIED`, `GPS_LOW_ACCURACY`: so vị trí sinh viên với vị trí giảng viên (bán kính 500 m, đã trừ sai số GPS của hai thiết bị). **Chỉ hoạt động sau khi giảng viên đặt vị trí**; trước đó không ai bị gắn cờ GPS. |
+| **Cờ GPS** | `OUT_OF_RANGE`, `GPS_DENIED`, `GPS_LOW_ACCURACY`: so vị trí sinh viên với vị trí giảng viên (khoảng cách tối đa do giảng viên chọn, mặc định 500 m, đã trừ sai số GPS của hai thiết bị). **Chỉ hoạt động sau khi giảng viên đặt vị trí**; trước đó không ai bị gắn cờ GPS. |
 
 Ví dụ nội dung một ô có nhiều cờ:
 ```
@@ -34,15 +34,21 @@ GPS_DENIED: no location from the student's device (denied)
 
 ### Giảng viên
 1. Mở `https://<tên-app>.streamlit.app/teacher`, đăng nhập bằng mật khẩu giảng viên.
-2. Nhập tên Lớp/Tab (ví dụ `L01`; không phân biệt hoa/thường, nhập sai sẽ báo kèm danh sách tab hiện có).
-3. Bấm **Tạo mã QR** và trình chiếu lên màn hình lớn (nút **Hiển thị toàn màn hình**). **Giữ trang này mở:** QR và mã xác nhận tự đổi, và việc dọn dữ liệu vị trí cũng chạy từ trang này.
+   Trang giảng viên có **hai chế độ**, chuyển bằng **thanh bên trái** (chỉ một trang):
+   * **Cấu hình**: mọi thứ giảng viên chỉnh. **Không chiếu chế độ này cho sinh viên.**
+   * **Hiển thị mã QR**: chỉ có mã QR và mã xác nhận, dùng để chiếu. Thanh bên có nút mũi tên **thu gọn** (trong thanh bên) và nút **hiện thanh bên** (góc trên bên trái khi đã thu gọn), giống thanh bên của Claude: thu gọn khi chiếu, mở lại khi cần đổi chế độ.
+2. Ở chế độ **Cấu hình**, nhập tên Lớp/Tab (ví dụ `L01`; không phân biệt hoa/thường, nhập sai sẽ báo kèm danh sách tab hiện có) và chọn thông số:
+   * **Mã QR tự đổi sau mỗi (giây)** (10-300, mặc định 30).
+   * **Mã xác nhận tự đổi sau mỗi (giây)** (5-120, mặc định 13).
+   * **Khoảng cách tối đa so với lớp học (mét)** (20-5000, mặc định 500). Dưới ô này có **cảnh báo chất lượng GPS** (ví dụ bán kính nhỏ hơn sai số GPS trong nhà, hoặc sai số thực tế đo được ở lớp).
+3. Bấm **Tạo mã QR** (trang vẫn ở chế độ **Cấu hình**). Khi sẵn sàng, **tự chọn** **Hiển thị mã QR** ở thanh bên rồi trình chiếu lên màn hình lớn; chọn lại **Cấu hình** bất cứ lúc nào để sửa hoặc làm lại. **Giữ trang này mở:** QR và mã xác nhận tự đổi, và việc dọn dữ liệu vị trí cũng chạy từ trang này. Muốn đổi thông số khi đang chạy: chuyển về **Cấu hình**, sửa rồi bấm **Áp dụng cấu hình** (đổi khoảng cách sẽ tự tính lại cờ GPS của sinh viên đã điểm danh).
 4. **Đặt vị trí lớp học (GPS):** GPS máy tính thường kém, nên làm bằng điện thoại:
    1. Dùng điện thoại quét chính mã QR vừa tạo, vào trang sinh viên.
    2. Kéo xuống cuối trang, bấm **Giảng viên? Mở trang giảng viên**, đăng nhập bằng mật khẩu (tên lớp được điền sẵn).
    3. Bấm **Đặt vị trí thiết bị này làm vị trí lớp học** và chọn **Cho phép** vị trí.
    
    Nút này cũng có trên máy tính. Vị trí mới kém chính xác hơn vị trí đã lưu sẽ **không ghi đè**, trừ khi giảng viên bấm xác nhận. Sinh viên điểm danh trước khi giảng viên đặt vị trí sẽ được kiểm tra lại ngay khi vị trí được đặt.
-5. Một phiên kéo dài **10 phút** kể từ lúc tạo mã. **Làm mới mã QR** bắt đầu lại 10 phút (giữ nguyên dữ liệu vị trí). **Tắt mã QR** kết thúc phiên.
+5. Một phiên kéo dài **10 phút** kể từ lúc tạo mã. **Làm mới mã QR** bắt đầu lại 10 phút (giữ nguyên dữ liệu vị trí, và dùng thông số đang chọn). **Tắt mã QR** kết thúc phiên.
 6. Mở Google Sheet, các ô có cờ là những dòng cần kiểm tra thủ công.
 
 ### Sinh viên
@@ -78,7 +84,7 @@ APP_SECRET_KEY   = "64-ky-tu-hex"   # python -c "import secrets; print(secrets.t
 [gcp_service_account]
 # ... toàn bộ nội dung file JSON của service account ...
 ```
-Lưu ý: nếu **không** đặt mật khẩu, hệ thống dùng mật khẩu mặc định `admin123` (và cảnh báo trên trang giảng viên). Đổi mật khẩu rồi nên khởi động lại app.
+> Lưu ý: nếu **không** đặt mật khẩu, hệ thống dùng mật khẩu mặc định `admin123` (và cảnh báo trên trang giảng viên). Đổi mật khẩu rồi nên khởi động lại app.
 
 ### Cấu hình Google Sheets
 1. Tạo Project trong [Google Cloud Console](https://console.cloud.google.com/), bật **Google Sheets API** và **Google Drive API**.
@@ -101,12 +107,48 @@ Khi chạy cục bộ có thể đặt mật khẩu bằng biến môi trường
 
 | Thông số | File | Mặc định |
 |---|---|---|
-| Chu kỳ đổi QR / số khung cũ được chấp nhận | `utils/security.py`: `QR_ROTATION_SECONDS`, `QR_ACCEPTED_PREVIOUS_SLOTS` | 30 s / 1 |
-| Chu kỳ đổi mã xác nhận / số mã cũ được chấp nhận | `SCREEN_CODE_PERIOD_SECONDS`, `SCREEN_CODE_ACCEPTED_PREVIOUS` | 13 s / 1 |
-| Thời lượng một phiên; thời gian sinh viên được nhập thông tin | `QR_VALIDITY_SECONDS`, `STUDENT_FORM_SECONDS` | 600 s |
-| Bán kính GPS; ngưỡng độ chính xác "quá mờ" | `utils/class_session.py`: `GPS_RADIUS_METERS`, `GPS_LOW_ACCURACY_METERS` | 500 m / 1000 m |
+Ba thông số sau do **giảng viên chỉnh ngay trên trang giảng viên** (mục **Cấu hình điểm danh**). Giá trị trong bảng là mặc định và khoảng cho phép (sửa trong code nếu muốn đổi):
 
-Nếu sinh viên hay gặp lỗi "mã xác nhận đã đổi", tăng `SCREEN_CODE_ACCEPTED_PREVIOUS` lên 2.
+| Thông số | Mặc định | Khoảng cho phép | Nằm ở |
+|---|---|---|---|
+| Chu kỳ đổi QR | 30 s | 10-300 s | `utils/security.py`: `DEFAULT_QR_ROTATION_SECONDS`; `utils/class_session.py`: `MIN_/MAX_QR_ROTATION_SECONDS` |
+| Chu kỳ đổi mã xác nhận | 13 s | 5-120 s | `DEFAULT_SCREEN_CODE_PERIOD_SECONDS`; `MIN_/MAX_SCREEN_CODE_PERIOD_SECONDS` |
+| Khoảng cách GPS tối đa | 500 m | 20-5000 m | `DEFAULT_GPS_RADIUS_METERS`; `MIN_/MAX_GPS_RADIUS_METERS` |
+
+Các thông số cố định (sửa trong code):
+
+| Thông số | File | Mặc định |
+|---|---|---|
+| Số khung QR / số mã xác nhận cũ được chấp nhận | `utils/security.py`: `QR_ACCEPTED_PREVIOUS_SLOTS`, `SCREEN_CODE_ACCEPTED_PREVIOUS` | 1 / 1 |
+| Thời lượng một phiên; thời gian sinh viên được nhập thông tin | `QR_VALIDITY_SECONDS`, `STUDENT_FORM_SECONDS` | 600 s |
+| Ngưỡng độ chính xác GPS "quá mờ" | `utils/class_session.py`: `GPS_LOW_ACCURACY_METERS` | 1000 m |
+
+Nếu sinh viên hay gặp lỗi "mã xác nhận đã đổi", tăng chu kỳ đổi mã xác nhận (hoặc tăng `SCREEN_CODE_ACCEPTED_PREVIOUS` lên 2). Chu kỳ QR được ký vào trong mỗi mã QR, nên đổi giữa chừng không làm mã đang hiển thị bị hỏng.
+
+---
+
+## 🎨 Định Dạng Google Sheet
+
+Giảng viên có thể tự định dạng Google Sheet (màu, đóng băng hàng, độ rộng cột, tô màu có điều kiện...) thoải mái, vì code chỉ ghi **giá trị chữ**, không đụng tới định dạng. Điều kiện là **không đổi các "tên trường" mà code dựa vào**:
+
+| Phần | Quy tắc |
+|---|---|
+| Hàng 1 | Là hàng tiêu đề; **không chèn hàng phía trên**, không gộp ô (merge) ở hàng này. |
+| Cột A, cột B | Cột A = **Mã SV**, cột B = **Họ Tên** (code dựa vào *vị trí* hai cột này). Không chèn thêm cột vào giữa hoặc phía trước. Nên đặt cột A là **Plain text** (Format → Number → Plain text) để mã số không bị đổi dạng, ví dụ thêm dấu phẩy hàng nghìn. |
+| Tiêu đề cột ngày | Có dạng `12-Dec-2026` (ngày-tháng viết tắt tiếng Anh-năm). Code tìm cột hôm nay bằng **chính chữ hiển thị** này, nên **không áp định dạng ngày (Date) lên ô tiêu đề**, nếu không sẽ bị tạo thêm một cột trùng ngày. |
+| Nội dung ô điểm danh | `X`, và các cờ bắt đầu bằng `Duplicate Device`, `OUT_OF_RANGE`, `GPS_DENIED`, `GPS_LOW_ACCURACY`. Code nhận ra cờ qua các chữ đầu dòng này, nên **không sửa tay các chữ đó** (xóa cả ô thì được). |
+| Cột bên phải | Cột ngày mới luôn được thêm **sau cột có dữ liệu cuối cùng ở hàng 1**. Đừng đặt cột tổng hợp ở bên phải các cột ngày; hãy đặt ở tab khác. |
+
+Gợi ý định dạng (làm một lần, các cột ngày mới tự áp dụng nếu vùng áp dụng đủ rộng):
+* Đóng băng hàng 1 và hai cột A:B (View → Freeze). In đậm hàng 1, nền xanh đậm `#030391`, chữ trắng.
+* Căn giữa các cột ngày; cột A, B rộng vừa phải.
+* **Tô màu có điều kiện** (Format → Conditional formatting) cho vùng `C2:ZZ`, theo thứ tự từ trên xuống (quy tắc đầu tiên khớp sẽ thắng, nên đặt cờ trước chữ `X`):
+  1. Văn bản **bắt đầu bằng** `Duplicate Device`: nền cam.
+  2. Văn bản **chứa** `OUT_OF_RANGE`: nền đỏ nhạt.
+  3. Văn bản **chứa** `GPS_`: nền vàng.
+  4. Văn bản **chính xác là** `X`: nền xanh lá nhạt.
+* Cờ có thể gồm nhiều dòng trong một ô; bật **Wrap** cho các cột ngày nếu muốn đọc đủ nội dung.
+* Quyền chia sẻ: nếu khóa vùng/sheet (Protect), phải để `client_email` của service account vẫn có quyền sửa.
 
 ---
 
