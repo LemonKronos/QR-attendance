@@ -629,6 +629,9 @@ if st.session_state.checkin_step == "input":
         """, unsafe_allow_javascript=True)
 
         if st.button("Tiếp tục", use_container_width=True):
+            # The lecturer chooses how often the on-screen code changes, so the
+            # check must use the settings of the session that is running now.
+            session_settings = class_session.get_session_settings(class_name)
             clean_student_id = student_id_input.strip()
             clean_student_name = " ".join(student_name_input.strip().split())
 
@@ -640,8 +643,13 @@ if st.session_state.checkin_step == "input":
                 and len(clean_student_id) == STUDENT_ID_LENGTH
             ):
                 show_message(f"Mã số sinh viên phải gồm đúng {STUDENT_ID_LENGTH} chữ số.")
+            elif not st.session_state.screen_code_ok and session_settings is None:
+                show_message("Phiên điểm danh đã kết thúc. Vui lòng xin giảng viên mã mới.")
             elif not st.session_state.screen_code_ok and not security.check_screen_code(
-                class_name, st.session_state.verified_session_id, screen_code_input
+                class_name,
+                st.session_state.verified_session_id,
+                screen_code_input,
+                session_settings.screen_code_period_seconds,
             ):
                 show_message(
                     "Mã xác nhận không đúng hoặc đã đổi. Hãy nhập mã đang hiển thị "
